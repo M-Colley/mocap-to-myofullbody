@@ -329,7 +329,7 @@ def repair(n, models):
       rec["final_pieces"] = final
       if trial.rep.any():
         mm = trial.mm
-        dq = np.abs(trial.Q[:, mm.adr] - trial.Q0[:, mm.adr])
+        dq = np.abs(mm.jx(trial.Q[:]) - mm.jx(trial.Q0[:]))
         j = int(np.argmax(dq.max(0)))
         D, _, _ = trial.marker_dist()
         D0 = trial.K["marker_dist"]

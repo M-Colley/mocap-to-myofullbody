@@ -251,7 +251,8 @@ class Body:
     self.m, self.d = m, mujoco.MjData(m)
     jn = [m.joint(j).name for j in range(1, m.njnt)]
     self.joint_names = jn
-    self.adr = np.array([m.jnt_qposadr[m.joint(n).id] for n in jn])
+    # qj columns = qpos[7:] (a ball joint fills 4 columns, its quaternion)
+    self.adr = np.arange(7, m.nq)
     col = collision_geoms(m)
     self.feet = {s: collision_geoms(m, (f"calcn_{s}", f"toes_{s}")) for s in "lr"}
     hands = collision_geoms(m, [f"{b}_{s}" for b in HAND_BODIES for s in "lr"])
@@ -260,9 +261,15 @@ class Body:
     self.other = np.array([g for g in col if g not in skip], int)
     self.all = np.array(col, int)
     coupled = {int(m.eq_obj1id[e]) for e in range(m.neq) if m.eq_type[e] == mujoco.mjtEq.mjEQ_JOINT}
-    self.ind = np.array([k for k, n in enumerate(jn) if m.joint(n).id not in coupled])
-    self.rng = np.array([m.jnt_range[m.joint(n).id] for n in jn])
-    self.lim = np.array([bool(m.jnt_limited[m.joint(n).id]) for n in jn])
+    # per qj column: its joint; the limit / speed checks use the independent hinge / slide columns
+    # (a ball joint's quaternion entries are not angles; its range is a cone, not checked here)
+    cj = np.concatenate([[j] * (4 if int(m.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_BALL) else 1)
+                         for j in range(1, m.njnt)]).astype(int)
+    self.col_joint = cj
+    self.ind = np.array([k for k, j in enumerate(cj) if j not in coupled
+                         and int(m.jnt_type[j]) != int(mujoco.mjtJoint.mjJNT_BALL)], int)
+    self.rng = m.jnt_range[cj]
+    self.lim = m.jnt_limited[cj].astype(bool)
     # self-penetration pairs: forearm / hand vs trunk, head, legs, other forearm / hand; leg vs other leg
     arm = {s: collision_geoms(m, [f"{b}_{s}" for b in ("ulna", "radius", "thirdmc", "secondmc", "fourthmc")])
            for s in "lr"}
@@ -399,7 +406,7 @@ def clip_checks(body, rp, rq, qj, rate, boxes=(), masks=False):
   qdd = np.diff(q, 2, axis=0) * rate ** 2
   out["qvel_max"] = float(np.abs(qd).max()) if len(qd) else 0.0
   out["qacc_max"] = float(np.abs(qdd).max()) if len(qdd) else 0.0
-  out["qacc_worst_joint"] = body.joint_names[int(ind[int(np.argmax(np.abs(qdd).max(0)))])] if len(qdd) else ""
+  out["qacc_worst_joint"] = body.m.joint(int(body.col_joint[int(ind[int(np.argmax(np.abs(qdd).max(0)))])])).name if len(qdd) else ""
   if L > 2:
     fm["d3"][1:-1] = np.abs(np.diff(q, 2, axis=0)).max(1) * rate ** 2 > JOINT_A
   # root

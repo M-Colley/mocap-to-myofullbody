@@ -92,7 +92,7 @@ def main():
     if os.path.exists(off):
       mm.set_offsets(np.load(off)["offsets"])
       pos, q = mk.root_from_pelvis(mm, P)
-      x0 = np.r_[pos, np.zeros(3), mm.qref[mm.adr]]
+      x0 = np.r_[pos, np.zeros(3), mm.jx(mm.qref)]
       x, err = mm.solve(P, x0, q, mtp_prior=0.1, robust=0.025)
       qq = mm.pose(x, q)
       pose = " ".join(f"{np.degrees(qq[adr[j]]):6.1f}" for j in JOINTS) + f" | {1e3 * np.nanmedian(err):.1f}"

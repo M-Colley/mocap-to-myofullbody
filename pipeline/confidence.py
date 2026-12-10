@@ -113,7 +113,7 @@ def trial(name):
 
   def frame(t):
     q = Q[t]
-    x = np.r_[q[:3], np.zeros(3), q[mm.adr]]
+    x = np.r_[q[:3], np.zeros(3), mm.jx(q)]
     M, J = jacobian(mm, x, q[3:7])
     e = M - P[t]
     ok = use[t] & np.isfinite(e).all(1)

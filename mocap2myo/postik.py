@@ -76,7 +76,7 @@ def body_deviation(mm, q_ref, q):
 
 def x_of(mm, q):
   """MarkerModel x of a full qpos (rotation vector 0, relative to the pose's own root) and its q_ref."""
-  return np.r_[q[:3], 0.0, 0.0, 0.0, q[mm.adr]], np.asarray(q[3:7], float)
+  return np.r_[q[:3], 0.0, 0.0, 0.0, mm.jx(q)], np.asarray(q[3:7], float)
 
 
 def distances(mm, Q, P):
@@ -170,7 +170,7 @@ class Tracker:
       xp = np.r_[q_root[:3], 0.0, 0.0, 0.0, joints_prev]
       xs = xp.copy()
       if start is not None:
-        xs[6:] = start[mm.adr]
+        xs[6:] = mm.jx(start)
       q_ref = np.asarray(q_root[3:7], float)
       lo, hi = mm.lo.copy(), mm.hi.copy()
       try:
@@ -213,7 +213,7 @@ def window_resolve(tr, Q_ref, Q2, a, b, pins, geoms=None):
       start = Q2[t].copy()
       for j, v in pins.get(t, {}).items():
         start[mm.adr[j]] = v
-      q = tr.solve(t, prev[mm.adr], (Q2[t], prev), pins.get(t), start=start, geoms=geoms)
+      q = tr.solve(t, mm.jx(prev), (Q2[t], prev), pins.get(t), start=start, geoms=geoms)
       sol[direction, t] = q
       prev = q
   dev = 0.0
@@ -221,7 +221,7 @@ def window_resolve(tr, Q_ref, Q2, a, b, pins, geoms=None):
     w = (b + 1 - t) / (n + 1) if one is None else float(one == "f")
     qf, qb = sol.get(("f", t), sol.get(("b", t))), sol.get(("b", t), sol.get(("f", t)))
     rot = Slerp([0, 1], Rotation.from_quat(np.stack([qb[[4, 5, 6, 3]], qf[[4, 5, 6, 3]]])))([w])[0]
-    x = np.r_[w * qf[:3] + (1 - w) * qb[:3], 0.0, 0.0, 0.0, w * qf[mm.adr] + (1 - w) * qb[mm.adr]]
+    x = np.r_[w * qf[:3] + (1 - w) * qb[:3], 0.0, 0.0, 0.0, w * mm.jx(qf) + (1 - w) * mm.jx(qb)]
     for j, v in pins.get(t, {}).items():
       x[6 + j] = v
     q = mm.pose(x, rot.as_quat()[[3, 0, 1, 2]])

@@ -168,7 +168,25 @@ class MarkerModel:
     self.bid = np.array([m.body(bodies[l] or root_body).id for l in LABELS])
     # a marker on a body that no IK joint moves relative to the pelvis (MyoLeg's trunk and
     # head, MS-Human-700 Locomotion's arms) would only pull the pelvis: left out
-    jbody = {int(m.jnt_bodyid[m.joint(n).id]) for n in p.ik_joints(m)}
+    # the bodies a joint moves: its own, and those of the joints that follow it through joint
+    # equalities (transitively: a leader joint on a body without markers, e.g. a spine
+    # coordinate that moves the vertebrae only through its followers, still moves markers)
+    follow = {}
+    for e in range(m.neq):
+      if int(m.eq_type[e]) == int(mujoco.mjtEq.mjEQ_JOINT) and m.eq_obj2id[e] >= 0:
+        follow.setdefault(int(m.eq_obj2id[e]), []).append(int(m.eq_obj1id[e]))
+
+    def moved_bodies(j, seen=None):
+      seen = set() if seen is None else seen
+      if j in seen:
+        return set()
+      seen.add(j)
+      out = {int(m.jnt_bodyid[j])}
+      for f in follow.get(j, []):
+        out |= moved_bodies(f, seen)
+      return out
+    self._moved_bodies = moved_bodies
+    jbody = set().union(*[moved_bodies(m.joint(n).id) for n in p.ik_joints(m)])
     pel = p.segment_body("pelvis")
     for k, l in enumerate(LABELS):
       if not self.active[k] or bodies[l] == pel:
@@ -190,17 +208,44 @@ class MarkerModel:
       return b in marked or any(reaches(c) for c in kids[b])
     keep = set(p.ik_cfg.get("mtp", [])) | {p.root_joint} | (set(NECK) if neck else set())
     self.unsolved_joints = [n for n in self.free if n not in keep
-                            and not reaches(int(m.jnt_bodyid[m.joint(n).id]))]
+                            and not any(reaches(b) for b in moved_bodies(m.joint(n).id))]
     self.free = [n for n in self.free if n not in self.unsolved_joints]
     self.w = np.array([ms.MARKERS[l][1] if a else 0.0 for l, a in zip(LABELS, self.active)])
-    self.adr = np.array([m.jnt_qposadr[m.joint(n).id] for n in self.free])
+    # Ball joints: three unknowns each, the rotation vector of the joint's rotation relative
+    # to its reference orientation (q = exp(rv) * q_ref; no gimbal lock, no equivalent angle
+    # sets). They are named "<joint>:rx/ry/rz" in self.free and have adr -1; convert with
+    # jx(Q) (qpos -> joint unknowns) and set_jx(q, xj) (joint unknowns -> qpos).
+    free, adr, self.balls = [], [], []
+    BALL = int(mujoco.mjtJoint.mjJNT_BALL)
+    for n in self.free:
+      j = m.joint(n).id
+      if int(m.jnt_type[j]) == BALL:
+        a = int(m.jnt_qposadr[j])
+        self.balls.append((len(free), a, sRot.from_quat(self.qref[a:a + 4][[1, 2, 3, 0]]),
+                           float(m.jnt_range[j][1]) if m.jnt_limited[j] else np.pi))
+        free += [f"{n}:r{c}" for c in "xyz"]
+        adr += [-1, -1, -1]
+      else:
+        free.append(n)
+        adr.append(int(m.jnt_qposadr[j]))
+    self.ball_joints = [n for n in self.free if int(m.jnt_type[m.joint(n).id]) == BALL]
+    self.free = free
+    self.adr = np.array(adr, int)
+    self._h = np.flatnonzero(self.adr >= 0)  # scalar (hinge / slide) unknowns
     self.mtp = np.array([self.free.index(n) for n in p.ik_cfg.get("mtp", [])], int)
     self.mtp_q0 = self.qref[self.adr[self.mtp]]  # the toes' neutral (MyoFullBody: 0)
     self.static_neutral = list(p.ik_cfg.get("static_neutral", []))
     self.neck_adr = np.array([m.jnt_qposadr[m.joint(n).id] for n in NECK]) if neck else np.zeros(0, int)
-    jid = [m.joint(n).id for n in self.free]
-    self.lo = np.array([m.jnt_range[j][0] if m.jnt_limited[j] else -np.pi for j in jid])
-    self.hi = np.array([m.jnt_range[j][1] if m.jnt_limited[j] else np.pi for j in jid])
+    lo, hi = [], []
+    for n in self.free:
+      j = m.joint(n.split(":")[0]).id
+      if ":" in n:  # ball: each rotation-vector component within the cone's half-angle
+        r = float(m.jnt_range[j][1]) if m.jnt_limited[j] else np.pi
+        lo.append(-r); hi.append(r)
+      else:
+        lo.append(m.jnt_range[j][0] if m.jnt_limited[j] else -np.pi)
+        hi.append(m.jnt_range[j][1] if m.jnt_limited[j] else np.pi)
+    self.lo, self.hi = np.array(lo), np.array(hi)
     heavy = p.ik_cfg.get("smooth_heavy", [])
     self.smooth_heavy = np.array([any(fnmatch.fnmatchcase(n, g) for g in heavy) for n in self.free])
     self.smooth_gated = [(self.free.index(j), self.free.index(g))
@@ -348,6 +393,27 @@ class MarkerModel:
     R = self.d.xmat[self.fp_body].reshape(-1, 3, 3)
     return self.d.xpos[self.fp_body] + np.einsum("nij,nj->ni", R, self.fp_local)
 
+  def jx(self, Q):
+    """Joint unknowns (x[6:]) of qpos Q ([..., nq])."""
+    Q = np.asarray(Q, float)
+    out = np.zeros(Q.shape[:-1] + (len(self.free),))
+    out[..., self._h] = Q[..., self.adr[self._h]]
+    for k, a, r0, _ in self.balls:
+      qb = Q[..., a:a + 4].reshape(-1, 4)
+      rv = (sRot.from_quat(qb[:, [1, 2, 3, 0]]) * r0.inv()).as_rotvec()
+      out[..., k:k + 3] = rv.reshape(Q.shape[:-1] + (3,))
+    return out
+
+  def set_jx(self, q, xj):
+    """Write joint unknowns xj (x[6:]) into qpos q ([..., nq]) in place; returns q."""
+    xj = np.asarray(xj, float)
+    q[..., self.adr[self._h]] = xj[..., self._h]
+    for k, a, r0, _ in self.balls:
+      rv = xj[..., k:k + 3].reshape(-1, 3)
+      qb = (sRot.from_rotvec(rv) * r0).as_quat()[:, [3, 0, 1, 2]]
+      q[..., a:a + 4] = qb.reshape(xj.shape[:-1] + (4,))
+    return q
+
   def set_offsets(self, off):
     self.m.site_pos[self.sid] = off
 
@@ -357,7 +423,7 @@ class MarkerModel:
     q[:3] = x[:3]
     r = sRot.from_rotvec(x[3:6]) * sRot.from_quat(q_root_ref[[1, 2, 3, 0]])
     q[3:7] = r.as_quat()[[3, 0, 1, 2]]
-    q[self.adr] = x[6:]
+    self.set_jx(q, x[6:])
     apply_joint_equalities(self.m, q)
     return q
 
@@ -628,7 +694,7 @@ def calibrate(mm, trials, n_frames=24, iters=5, prior=2.0, max_shift=0.06, seed=
       is_static = fi >= n_dyn
       fl = 0.0 if fi < n_rand else flat if is_static else {s: flat for s in sides[fi - n_rand]}
       pos, q = root_from_pelvis(mm, P)
-      x0 = np.r_[pos, np.zeros(3), mm.qref[mm.adr]]
+      x0 = np.r_[pos, np.zeros(3), mm.jx(mm.qref)]
       best = None
       for k in range(3 if it == 0 and not is_static else 1):
         xs = x0.copy()
@@ -723,7 +789,7 @@ def first_frame(mm, P, restarts=8, seed=0, outlier=None, mtp_prior=0.0, robust=N
   pos, q_ref = root_from_pelvis(mm, P)
   cands = []
   for k in range(restarts):
-    xs = np.r_[pos, np.zeros(3), mm.qref[mm.adr]]
+    xs = np.r_[pos, np.zeros(3), mm.jx(mm.qref)]
     if k:
       xs[6:] = mm.lo + rng.random(len(mm.lo)) * (mm.hi - mm.lo)
     if mtp_prior:

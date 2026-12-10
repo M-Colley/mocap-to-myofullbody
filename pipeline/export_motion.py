@@ -83,7 +83,7 @@ def phys_masks(mm, groups, Q, rate, floor, ok, P, scene=None):
   each stretch of ok frames (mm: the subject's model with its offsets; scene: mocap2myo.scenes.Support or None).
   The P4 joint test is on the IK's free joints: the equality-coupled ones follow them with gains up to ~1.7
   (knee_angle_beta_rotation1), so a knee at the IK's speed bound legitimately moves them faster."""
-  hinge = np.asarray(mm.adr)  # the IK's joints (the coupled ones are functions of them)
+  hinge = np.asarray(mm.adr)[np.asarray(mm.adr) >= 0]  # the IK's scalar joints (ball joints: no P4 speed test) (the coupled ones are functions of them)
   T = len(Q)
   out = {k: np.zeros(T, bool) for k in ("p1", "p2", "p4")}
   for k in ("low_sole", "low_hand", "low_all"):

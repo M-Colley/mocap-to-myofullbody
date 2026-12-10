@@ -51,7 +51,7 @@ def trial(name):
     q = Q[f]
     if np.isnan(q).any():
       continue
-    x0 = np.r_[q[:3], np.zeros(3), q[mm.adr]]
+    x0 = np.r_[q[:3], np.zeros(3), mm.jx(q)]
     kw = dict(mtp_prior=E.MTP_PRIOR, robust=E.ROBUST or None)
     x_all, _ = mm.solve(P[f], x0, q[3:7], **kw)
     M_all = mm.markers(mm.pose(x_all, q[3:7]))

@@ -77,7 +77,7 @@ def ours(trial, ikd, P, st, rate):
   M /= s
   adr = {j: mm.m.jnt_qposadr[mm.m.joint(j).id] for j in ANGLES}
   ang = {j: np.degrees(Q[:, adr[j]]) for j in ANGLES}
-  free = Q[:, mm.adr]
+  free = mm.jx(Q[:])
   return dict(resid=resid(M, P), angles=ang,
               stand_knee=max(float(np.nanmedian(ang[f"knee_angle_{x}"][st])) for x in "rl"),
               stand_hip=max(abs(float(np.nanmedian(ang[f"hip_flexion_{x}"][st]))) for x in "rl"),

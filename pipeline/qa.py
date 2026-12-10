@@ -40,9 +40,16 @@ def qa(name, m, d, foot, task, task_kw=None):
   E = K["marker_err"]
   body = [i for i, l in enumerate(K["labels"]) if l not in config.marker_set().HEAD_LABELS]
   floor = float(D["floor_z"]) * s if "floor_z" in D else None
-  # joint speed (hinge joints only, rad/s)
+  # joint speed (hinge joints; ball joints by their rotation angle; rad/s)
   hj = [m.jnt_qposadr[j] for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE]
   qd = np.abs(np.diff(Q[:, hj], axis=0)) * rate
+  # ball joints: the rotation angle between consecutive frames' quaternions
+  for j in range(m.njnt):
+    if int(m.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_BALL):
+      a = m.jnt_qposadr[j]
+      dot = np.abs(np.sum(Q[1:, a:a + 4] * Q[:-1, a:a + 4], 1)) / (
+        np.linalg.norm(Q[1:, a:a + 4], axis=1) * np.linalg.norm(Q[:-1, a:a + 4], axis=1))
+      qd = np.c_[qd, 2 * np.arccos(np.clip(dot, 0, 1)) * rate]
   frames = np.arange(0, len(Q), step)
   sole = np.zeros(len(frames))
   for k, f in enumerate(frames):
