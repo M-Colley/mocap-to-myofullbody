@@ -180,7 +180,7 @@ def cmd_demo(args):
       (raw / f).write_bytes(z.read(f"{DEMO_DIR_IN_ZIP}/{f}"))
       print(f"  {f} ({(raw / f).stat().st_size // 1024} kB)")
   args.dataset, args.root = str(_repo() / "datasets" / "moissenet2019.toml"), str(root)
-  args.start = args.only = None
+  args.start = args.only = args.stop = None
   args.trials, args.muscles, args.opensim, args.osim_python = [], False, False, None
   args.gpu, args.workers = False, None
   cmd_run(args)

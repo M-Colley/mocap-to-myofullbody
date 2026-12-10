@@ -436,7 +436,7 @@ def scale_spec(spec, profile, m0, A, S):
     lr = np.asarray(a.lengthrange, float)
     if lr[1] > lr[0]:
       i = a.id
-      r = r_act[i] if m0.actuator_trntype[i] in (mujoco.mjtTrn.mjTRN_TENDON,) else (
+      r = r_act[i] if int(m0.actuator_trntype[i]) == int(mujoco.mjtTrn.mjTRN_TENDON) else (
         jf[m0.actuator_trnid[i][0]] if m0.actuator_trntype[i] == mujoco.mjtTrn.mjTRN_JOINT else 1.0)
       a.lengthrange = (lr * r).tolist()
   return spec.compile()

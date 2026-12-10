@@ -204,17 +204,17 @@ def export_model(out_dir, profile=None):
     muscles.append(dict(name=m.actuator(a).name, sites=chain))
   T = mujoco.mjtGeom
   if mfb:  # MyoFullBody: its contact capsules / ellipsoids
-    kinds = {T.mjGEOM_CAPSULE: "capsule", T.mjGEOM_ELLIPSOID: "ellipsoid"}
+    kinds = {int(T.mjGEOM_CAPSULE): "capsule", int(T.mjGEOM_ELLIPSOID): "ellipsoid"}
     vol = [g for g in range(m.ngeom)
-           if m.geom_type[g] in kinds and (m.geom_contype[g] or m.geom_conaffinity[g])]
+           if int(m.geom_type[g]) in kinds and (m.geom_contype[g] or m.geom_conaffinity[g])]
   else:  # solid primitives (no wrapping cylinders, group 3 or massless helper bodies)
-    kinds = {T.mjGEOM_CAPSULE: "capsule", T.mjGEOM_ELLIPSOID: "ellipsoid",
-             T.mjGEOM_SPHERE: "sphere", T.mjGEOM_BOX: "box"}
+    kinds = {int(T.mjGEOM_CAPSULE): "capsule", int(T.mjGEOM_ELLIPSOID): "ellipsoid",
+             int(T.mjGEOM_SPHERE): "sphere", int(T.mjGEOM_BOX): "box"}
     vol = [g for g in range(m.ngeom)
-           if m.geom_type[g] in kinds and in_body(m.geom_bodyid[g]) and m.geom_group[g] != 3
+           if int(m.geom_type[g]) in kinds and in_body(m.geom_bodyid[g]) and m.geom_group[g] != 3
            and m.body_mass[m.geom_bodyid[g]] > 1e-3 and m.geom_size[g][0] > 0.005
            and (m.geom_contype[g] or m.geom_conaffinity[g] or m.geom_type[g] == T.mjGEOM_BOX)]
-  volumes = [dict(type=kinds[m.geom_type[g]], body=int(m.geom_bodyid[g]),
+  volumes = [dict(type=kinds[int(m.geom_type[g])], body=int(m.geom_bodyid[g]),
                   pos=[float(x) for x in m.geom_pos[g]], quat=[float(x) for x in m.geom_quat[g]],
                   size=[float(x) for x in m.geom_size[g]]) for g in vol]
   d = mujoco.MjData(m)

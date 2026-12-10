@@ -268,7 +268,7 @@ class GpuKinematics:
             if j != root_j] if m.body_jntnum[b] > 0 else []
       bjn.append(len(js))
       for j in js:
-        if m.jnt_type[j] not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+        if int(m.jnt_type[j]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
           raise NotImplementedError(f"GPU IK: joint {m.joint(j).name} is neither a hinge nor "
                                     "a slide")
         jt.append(int(m.jnt_type[j]))

@@ -716,8 +716,8 @@ def sole_points(nt: Neutral) -> list[dict]:
   if mode == "collision":
     types = c.get("sole_geom_types", ["capsule", "sphere", "ellipsoid", "box"])
     T = mujoco.mjtGeom
-    tnames = {T.mjGEOM_CAPSULE: "capsule", T.mjGEOM_SPHERE: "sphere",
-              T.mjGEOM_ELLIPSOID: "ellipsoid", T.mjGEOM_BOX: "box"}
+    tnames = {int(T.mjGEOM_CAPSULE): "capsule", int(T.mjGEOM_SPHERE): "sphere",
+              int(T.mjGEOM_ELLIPSOID): "ellipsoid", int(T.mjGEOM_BOX): "box"}
     where = {}  # body id -> (side, heel body?, toe body?)
     for sd, bodies in sb.items():
       bid = [m.body(bn).id for bn in bodies]
@@ -726,7 +726,7 @@ def sole_points(nt: Neutral) -> list[dict]:
     for g in range(m.ngeom):
       b = int(m.geom_bodyid[g])
       t = m.geom_type[g]
-      if b not in where or not (m.geom_contype[g] or m.geom_conaffinity[g]) or tnames.get(t) not in types:
+      if b not in where or not (m.geom_contype[g] or m.geom_conaffinity[g]) or tnames.get(int(t)) not in types:
         continue
       sd, heel_body, toe_body = where[b]
       Rb = d.xmat[b].reshape(3, 3)
