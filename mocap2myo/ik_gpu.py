@@ -107,16 +107,19 @@ def _fk_kernel(root_pos: wp.array(dtype=_V3), root_R: wp.array(dtype=_M33),
                j_axis: wp.array(dtype=_V3), j_pos: wp.array(dtype=_V3),
                j_off: wp.array(dtype=int), j_mode: wp.array(dtype=int),
                j_k: wp.array(dtype=int), j_lq0: wp.array(dtype=_F64),
-               j_coef: wp.array2d(dtype=_F64),
+               j_coef: wp.array2d(dtype=_F64), j_q0: wp.array(dtype=_Q),
                xpos: wp.array2d(dtype=_V3), xmat: wp.array2d(dtype=_M33),
                jaxis: wp.array2d(dtype=_V3), janc: wp.array2d(dtype=_V3),
-               jdq: wp.array2d(dtype=_F64)):
+               jdq: wp.array2d(dtype=_F64), jbax: wp.array3d(dtype=_V3)):
   """Body poses (mj_kinematics on the pruned tree, with quaternions as MuJoCo) along
   one root-to-leaf branch per thread (legs, arms, head side by side; bodies the
   branches share are computed by each of them, identically). Hinge / slide joints
   use qpos - qpos0. MyoFullBody's joints all sit at their body's origin; j_off marks
   the ones that do not (the optional neck), turned about their anchor as MuJoCo
-  does."""
+  does. Ball joints (j_type 1): an IK joint's quaternion is exp(rv) * j_q0 with rv its
+  three unknowns q[j_k .. j_k + 2] (ik.MarkerModel.balls), a constant one is j_q0;
+  jbax holds the world axes of the three rotation-vector columns (the frame before the
+  ball times the SO(3) left Jacobian of rv), jdq = 1."""
   b, br = wp.tid()
   pos = root_pos[b]
   qt = wp.quat_from_matrix(root_R[b])
@@ -128,6 +131,35 @@ def _fk_kernel(root_pos: wp.array(dtype=_V3), root_R: wp.array(dtype=_M33),
     qt = qt * b_quat[i]
     for jj in range(b_jnum[i]):
       j = b_jadr[i] + jj
+      if j_type[j] == 1:  # ball
+        anc = pos
+        if j_off[j] != 0:
+          anc = pos + wp.quat_rotate(qt, j_pos[j])
+        qb = j_q0[j]
+        if j_mode[j] == 0:
+          k = j_k[j]
+          rv = _V3(q[b, k], q[b, k + 1], q[b, k + 2])
+          th = wp.length(rv)
+          z = _F64(0.0)
+          K = _M33(z, -rv[2], rv[1], rv[2], z, -rv[0], -rv[1], rv[0], z)
+          c1 = _F64(0.5)
+          c2 = _F64(1.0) / _F64(6.0)
+          ex = _Q(z, z, z, _F64(1.0))
+          if th > _F64(1e-8):
+            c1 = (_F64(1.0) - wp.cos(th)) / (th * th)
+            c2 = (th - wp.sin(th)) / (th * th * th)
+            ex = _Q(rv * (wp.sin(th * _F64(0.5)) / th), wp.cos(th * _F64(0.5)))
+          Jl = wp.identity(n=3, dtype=_F64) + c1 * K + c2 * (K @ K)
+          for cc in range(3):
+            jbax[b, j, cc] = wp.quat_rotate(qt, _V3(Jl[0, cc], Jl[1, cc], Jl[2, cc]))
+          qb = ex * qb
+        jaxis[b, j] = _V3(_F64(0.0), _F64(0.0), _F64(0.0))
+        janc[b, j] = anc
+        jdq[b, j] = _F64(1.0)
+        qt = qt * qb
+        if j_off[j] != 0:
+          pos = anc - wp.quat_rotate(qt, j_pos[j])
+        continue
       mode = j_mode[j]
       ang = j_coef[j, 0]  # value - qpos0 (mode 2: constant)
       dq = _F64(0.0)
@@ -167,7 +199,8 @@ def _pts_kernel(root_pos: wp.array(dtype=_V3), group: wp.array(dtype=int),
                 xpos: wp.array2d(dtype=_V3), xmat: wp.array2d(dtype=_M33),
                 jaxis: wp.array2d(dtype=_V3), janc: wp.array2d(dtype=_V3),
                 jdq: wp.array2d(dtype=_F64), pts: wp.array2d(dtype=_V3),
-                jac: wp.array3d(dtype=_V3)):
+                jac: wp.array3d(dtype=_V3), j_k: wp.array(dtype=int),
+                jbax: wp.array3d(dtype=_V3)):
   """Point k's world position and column c of its Jacobian wrt [root pos 3, root
   world rotation 3, free joints]: the joints driven by free joint c - 6 (itself and
   its equality followers, pj_*) that move point k (anc), one thread per column."""
@@ -196,7 +229,9 @@ def _pts_kernel(root_pos: wp.array(dtype=_V3), group: wp.array(dtype=int),
       j = pj_joint[n]
       if anc[k, j] != 0:
         u = jaxis[b, j]
-        if j_type[j] != 2:
+        if j_type[j] == 1:  # ball: this column's rotation-vector component
+          u = wp.cross(jbax[b, j, c - 6 - j_k[j]], pnt - janc[b, j])
+        elif j_type[j] != 2:
           u = wp.cross(jaxis[b, j], pnt - janc[b, j])
         v = v + u * jdq[b, j]
   jac[b, k, c] = v
@@ -229,8 +264,11 @@ class GpuKinematics:
       raise NotImplementedError("GPU IK: the markers' bodies must hang from the root body's "
                                 "free joint (qpos[0:7])")
     idx = {b: i for i, b in enumerate(order)}
-    free_jid = [m.joint(n).id for n in mm.free]
-    kfree = {j: k for k, j in enumerate(free_jid)}
+    # IK joint -> index of its first unknown (a ball joint has three, "<joint>:rx/ry/rz")
+    kfree = {}
+    for k, n in enumerate(mm.free):
+      kfree.setdefault(m.joint(n.split(":")[0]).id, k)
+    BALL = int(mujoco.mjtJoint.mjJNT_BALL)
     # What each joint is in MarkerModel.pose (the reference pose, the free joints, then
     # kinematics.apply_joint_equalities in MuJoCo's order): a free joint of the IK, an
     # equality follower of one (lead: joint -> (leader, polynomial)), or a constant (the
@@ -238,9 +276,11 @@ class GpuKinematics:
     # their order, as the CPU applies them.
     lead, dep = {}, set(kfree)
     for e in range(m.neq):
-      if m.eq_type[e] != mujoco.mjtEq.mjEQ_JOINT:
+      if int(m.eq_type[e]) != int(mujoco.mjtEq.mjEQ_JOINT):
         continue
       j1, j2 = int(m.eq_obj1id[e]), int(m.eq_obj2id[e])
+      if int(m.jnt_bodyid[j1]) not in need:  # moves no marker or sole point (e.g. a patella)
+        continue
       if j1 in kfree:
         raise NotImplementedError(f"GPU IK: {m.joint(j1).name} is an IK joint and an "
                                   "equality follower")
@@ -256,7 +296,7 @@ class GpuKinematics:
     qc = qref.copy()
     apply_joint_equalities(m, qc)
     bp, bpos, bR, bja, bjn = [], [], [], [], []
-    jt, jax, jpos, jmode, jk, jlq0, jcoef = [], [], [], [], [], [], []
+    jt, jax, jpos, jmode, jk, jlq0, jcoef, jq0 = [], [], [], [], [], [], [], []
     for b in order:
       bp.append(idx[int(m.body_parentid[b])] if b != root_body else -1)
       bpos.append(m.body_pos[b])
@@ -268,15 +308,21 @@ class GpuKinematics:
             if j != root_j] if m.body_jntnum[b] > 0 else []
       bjn.append(len(js))
       for j in js:
-        if int(m.jnt_type[j]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
-          raise NotImplementedError(f"GPU IK: joint {m.joint(j).name} is neither a hinge nor "
-                                    "a slide")
+        if int(m.jnt_type[j]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE), BALL):
+          raise NotImplementedError(f"GPU IK: joint {m.joint(j).name} is neither a hinge, a "
+                                    "slide nor a ball")
         jt.append(int(m.jnt_type[j]))
         jax.append(m.jnt_axis[j])
         jpos.append(m.jnt_pos[j])
         a = m.jnt_qposadr[j]
         c = np.zeros(5)
-        if j in kfree:
+        jq0.append([0.0, 0.0, 0.0, 1.0])
+        if int(m.jnt_type[j]) == BALL:  # an IK joint: exp(rv) * reference; else the reference
+          jq0[-1] = list(qc[a:a + 4][[1, 2, 3, 0]] if j not in kfree else qref[a:a + 4][[1, 2, 3, 0]])
+          jmode.append(0 if j in kfree else 2)
+          jk.append(kfree.get(j, 0))
+          jlq0.append(0.0)
+        elif j in kfree:
           jmode.append(0)
           jk.append(kfree[j])
           jlq0.append(m.qpos0[a])
@@ -322,10 +368,14 @@ class GpuKinematics:
     self._j_k = wp.array(np.array(jk, np.int32), dtype=int, device=dv)
     self._j_lq0 = wp.array(np.array(jlq0), dtype=_F64, device=dv)
     self._j_coef = wp.array(np.array(jcoef), dtype=_F64, device=dv)
+    self._j_q0 = wp.array(np.array(jq0), dtype=_Q, device=dv)
     # per free joint, the joints it drives (itself, its equality followers); per point,
     # the joints that move it (on its body or an ancestor)
     jmode_a, jk_a = np.array(jmode), np.array(jk)
-    pj = [np.flatnonzero((jmode_a != 2) & (jk_a == k)) for k in range(self.nfree)]
+    jt_a = np.array(jt)
+    # a ball joint drives the three unknowns from its j_k on
+    pj = [np.flatnonzero((jmode_a != 2) & ((jk_a == k) | ((jt_a == BALL) & (jk_a < k) & (k < jk_a + 3))))
+          for k in range(self.nfree)]
     self._pj_start = wp.array(np.r_[0, np.cumsum([len(x) for x in pj])].astype(np.int32),
                               dtype=int, device=dv)
     self._pj_joint = wp.array(np.concatenate(pj).astype(np.int32), dtype=int, device=dv)
@@ -359,9 +409,10 @@ class GpuKinematics:
       jaxis = wp.zeros((B, self.nj), dtype=_V3, device=dv)
       janc = wp.zeros((B, self.nj), dtype=_V3, device=dv)
       jdq = wp.zeros((B, self.nj), dtype=_F64, device=dv)
+      jbax = wp.zeros((B, self.nj, 3), dtype=_V3, device=dv)
       pts = torch.zeros((B, self.npt, 3), dtype=torch.float64, device=t)
       jac = torch.zeros((B, self.npt, self.nx, 3), dtype=torch.float64, device=t)
-      self._scratch[B] = (xpos, xmat, jaxis, janc, jdq, pts, jac,
+      self._scratch[B] = (xpos, xmat, jaxis, janc, jdq, jbax, pts, jac,
                           wp.from_torch(pts, dtype=_V3), wp.from_torch(jac, dtype=_V3))
     return self._scratch[B]
 
@@ -370,13 +421,15 @@ class GpuKinematics:
     device) -> points [B, npt, 3] (markers in LABELS order, then sole points) and
     their Jacobians [B, npt, 3, nx] (new tensors)."""
     B = pos.shape[0]
-    xpos, xmat, jaxis, janc, jdq, pts, jac, wpts, wjac = self._buffers(B)
+    xpos, xmat, jaxis, janc, jdq, jbax, pts, jac, wpts, wjac = self._buffers(B)
     # launch on torch's current stream (no stream switch: that would make warp wait on
     # its own stream, which breaks CUDA-graph capture)
-    ts = torch.cuda.current_stream(self.device)
-    stream = self._streams.get(ts.cuda_stream)
-    if stream is None:
-      stream = self._streams[ts.cuda_stream] = wp.stream_from_torch(ts)
+    stream = None  # warp's CPU device (tests) has no streams
+    if self.wdev.is_cuda:
+      ts = torch.cuda.current_stream(self.device)
+      stream = self._streams.get(ts.cuda_stream)
+      if stream is None:
+        stream = self._streams[ts.cuda_stream] = wp.stream_from_torch(ts)
     wpos = wp.from_torch(pos.contiguous(), dtype=_V3)
     wR = wp.from_torch(R.contiguous(), dtype=_M33)
     wq = wp.from_torch(q.contiguous())
@@ -384,11 +437,12 @@ class GpuKinematics:
     wp.launch(_fk_kernel, dim=(B, self.nbr), device=self.wdev, stream=stream,
               inputs=[wpos, wR, wq, self._br_start, self._br_body, self._b_pos, self._b_quat,
                       self._b_jadr, self._b_jnum, self._j_type, self._j_axis, self._j_pos,
-                      self._j_off, self._j_mode, self._j_k, self._j_lq0, self._j_coef,
-                      xpos, xmat, jaxis, janc, jdq])
+                      self._j_off, self._j_mode, self._j_k, self._j_lq0, self._j_coef, self._j_q0,
+                      xpos, xmat, jaxis, janc, jdq, jbax])
     wp.launch(_pts_kernel, dim=(B, self.npt, self.nx), device=self.wdev, stream=stream,
               inputs=[wpos, wg, self._pt_body, self._pt_off, self._anc, self._pj_start,
-                      self._pj_joint, self._j_type, xpos, xmat, jaxis, janc, jdq, wpts, wjac])
+                      self._pj_joint, self._j_type, xpos, xmat, jaxis, janc, jdq, wpts, wjac,
+                      self._j_k, jbax])
     return pts.clone(), jac.transpose(2, 3).clone()
 
 
@@ -1378,7 +1432,7 @@ def ik_trials_gpu(mm, Ps, smooth=0.05, restarts=8, seed=0, rate=None, contact=Tr
     Qs = np.repeat(qref[None], Ns[i], 0)
     Qs[:, :3] = o_pos[sl]
     Qs[:, 3:7] = quat
-    Qs[:, mm.adr] = o_q[sl]
+    mm.set_jx(Qs, o_q[sl])
     _apply_eq(m, Qs)
     err = np.linalg.norm(o_pts[sl] - P[seq], axis=-1)
     err[:, ~acts[i]] = np.nan
