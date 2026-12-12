@@ -85,6 +85,23 @@ def test_ball_angle():
   assert sRot.from_quat(q[a:a + 4][[1, 2, 3, 0]]).magnitude() <= limit + 1e-12
 
 
+def test_rotated_initial_pose_keeps_model_reference(monkeypatch):
+  from mocap2myo import profile
+
+  def rotated_start(self, m):
+    q = m.qpos0.copy()
+    a = m.joint("shoulder_ball_r").qposadr[0]
+    q[a:a + 4] = sRot.from_rotvec([0.5, 0., 0.]).as_quat()[[3, 0, 1, 2]]
+    return q
+
+  monkeypatch.setattr(profile.Profile, "reference_qpos", rotated_start)
+  mm = ball_model()
+  k = mm.free.index("shoulder_ball_r:rx")
+  np.testing.assert_allclose(mm.jx(mm.m.qpos0)[k:k + 3], 0., atol=1e-14)
+  np.testing.assert_allclose(mm.jx(mm.qref)[k:k + 3], [0.5, 0., 0.], atol=1e-14)
+  np.testing.assert_allclose(mm.set_jx(mm.qref.copy(), mm.jx(mm.m.qpos0)), mm.m.qpos0, atol=1e-14)
+
+
 def test_speed_box_at_angle_limit():
   # Radially normalizing the first row would violate the previous frame's speed box.
   q = np.array([[0.9, 0.3, 0.45], [0.1, 0.0, 0.2], [0., 0., 0.]])
