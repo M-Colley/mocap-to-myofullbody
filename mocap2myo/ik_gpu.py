@@ -318,7 +318,8 @@ class GpuKinematics:
         c = np.zeros(5)
         jq0.append([0.0, 0.0, 0.0, 1.0])
         if int(m.jnt_type[j]) == BALL:  # an IK joint: exp(rv) * reference; else the reference
-          jq0[-1] = list(qc[a:a + 4][[1, 2, 3, 0]] if j not in kfree else qref[a:a + 4][[1, 2, 3, 0]])
+          ref = m.qpos0 if j in kfree else qc
+          jq0[-1] = list(ref[a:a + 4][[1, 2, 3, 0]])
           jmode.append(0 if j in kfree else 2)
           jk.append(kfree.get(j, 0))
           jlq0.append(0.0)
@@ -518,6 +519,8 @@ class GpuIK:
     self.pelvis = torch.tensor(info["pelvis_mask"], device=device)
     self.jlo = torch.tensor(mm.lo, **t)
     self.jhi = torch.tensor(mm.hi, **t)
+    self.ball_idx = torch.tensor(mm.ball_idx, device=device)
+    self.ball_radius2 = torch.tensor(mm.ball_radius2, **t)
     self.mtp_mask = torch.zeros(self.nf, **t)
     self.mtp_mask[torch.tensor(info["mtp"], dtype=torch.long, device=device)] = 1
     self.mtp_q0 = torch.zeros(self.nf, **t)
@@ -614,6 +617,7 @@ class GpuIK:
     CPU's least_squares does) and reset the solver state; frames already marked
     done stay as they are."""
     bt.q.copy_(torch.minimum(torch.maximum(bt.q, bt.lo + 1e-9), bt.hi - 1e-9))
+    mk._limit_balls(bt.q, bt.lo, bt.hi, self.ball_idx, self.ball_radius2, torch)
     F, H, g, pts = self._eval(bt, bt.pos, bt.R, bt.q)
     bt.F.copy_(F)
     bt.H.copy_(H)
@@ -663,6 +667,7 @@ class GpuIK:
     pos_t = bt.pos + dx[:, :3]
     R_t = _rotvec_to_mat(dx[:, 3:6]) @ bt.R
     q_t = torch.minimum(torch.maximum(q + dx[:, 6:], lo), hi)
+    mk._limit_balls(q_t, lo, hi, self.ball_idx, self.ball_radius2, torch)
     F_t, H_t, g_t, pts_t = self._eval(bt, pos_t, R_t, q_t)
     acc = (ok & (F_t <= bt.F)) | (work & fresh)
     step = dx.abs().amax(1)

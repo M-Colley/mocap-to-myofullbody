@@ -120,6 +120,29 @@ def load_trial(path, max_gap_s=0.2, lowpass_hz=None, mm=None, gap_fill="spline")
   return P * s, rate, s
 
 
+def _limit_balls(q, lo, hi, idx, radius2, xp=np):
+  """Enforce the rotation angle after clipping each component to its speed bounds.
+
+  Intersect the segment from the box point nearest zero to the proposed rotation
+  with the limit sphere. Both endpoints satisfy the speed bounds. The box contains
+  the previous feasible pose, so its nearest point is inside the sphere.
+  q is a writable array of joint variables with any number of leading dimensions.
+  """
+  if not len(idx):
+    return
+  v = q[..., idx]
+  v2 = (v * v).sum(-1, keepdims=True)
+  if xp is np and (v2 <= radius2).all():
+    return
+  base = xp.clip(v * 0, lo[..., idx], hi[..., idx])
+  delta = v - base
+  a = (delta * delta).sum(-1, keepdims=True)
+  b = (base * delta).sum(-1, keepdims=True)
+  c = xp.clip(radius2 - (base * base).sum(-1, keepdims=True), 0.0, None)
+  t = (xp.sqrt(b * b + a * c) - b) / xp.clip(a, 1e-30, None)
+  q[..., idx] = xp.where(v2 > radius2, base + t * delta, v)
+
+
 class MarkerModel:
   """A model profile with a marker set's markers as sites, the IK's free joints, sole points
   and palms. profile / markerset: names or objects (default M2M_MODEL / M2M_MARKER_SET).
@@ -211,23 +234,29 @@ class MarkerModel:
                             and not any(reaches(b) for b in moved_bodies(m.joint(n).id))]
     self.free = [n for n in self.free if n not in self.unsolved_joints]
     self.w = np.array([ms.MARKERS[l][1] if a else 0.0 for l, a in zip(LABELS, self.active)])
-    # Ball joints: three unknowns each, the rotation vector of the joint's rotation relative
-    # to its reference orientation (q = exp(rv) * q_ref; no gimbal lock, no equivalent angle
-    # sets). They are named "<joint>:rx/ry/rz" in self.free and have adr -1; convert with
+    # Ball joints use rotation vectors relative to the MuJoCo reference (qpos0)
+    # so a limited joint's angle is the norm even with a nonzero neutral keyframe.
+    # They are named "<joint>:rx/ry/rz" in self.free and have adr -1; convert with
     # jx(Q) (qpos -> joint unknowns) and set_jx(q, xj) (joint unknowns -> qpos).
     free, adr, self.balls = [], [], []
+    limited, radii = [], []
     BALL = int(mujoco.mjtJoint.mjJNT_BALL)
     for n in self.free:
       j = m.joint(n).id
       if int(m.jnt_type[j]) == BALL:
         a = int(m.jnt_qposadr[j])
-        self.balls.append((len(free), a, sRot.from_quat(self.qref[a:a + 4][[1, 2, 3, 0]]),
+        if m.jnt_limited[j] and m.jnt_range[j, 1] < np.pi:
+          limited.append(len(free))
+          radii.append(m.jnt_range[j, 1])
+        self.balls.append((len(free), a, sRot.from_quat(m.qpos0[a:a + 4][[1, 2, 3, 0]]),
                            float(m.jnt_range[j][1]) if m.jnt_limited[j] else np.pi))
         free += [f"{n}:r{c}" for c in "xyz"]
         adr += [-1, -1, -1]
       else:
         free.append(n)
         adr.append(int(m.jnt_qposadr[j]))
+    self.ball_idx = np.asarray(limited, int)[:, None] + np.arange(3)
+    self.ball_radius2 = np.square(np.asarray(radii, float)[:, None])
     self.ball_joints = [n for n in self.free if int(m.jnt_type[m.joint(n).id]) == BALL]
     self.free = free
     self.adr = np.array(adr, int)
@@ -493,7 +522,14 @@ class MarkerModel:
       aid = np.array(sorted(contact["anchors"]), int)
       atg = np.array([contact["anchors"][i] for i in aid]).reshape(-1, 3)
 
+    def feasible(x):
+      if len(self.ball_idx):
+        x = x.copy()
+        _limit_balls(x[6:], lo[6:], hi[6:], self.ball_idx, self.ball_radius2)
+      return x
+
     def res(x):
+      x = feasible(x)
       e = (self.markers(self.pose(x, q_root_ref))[ok] - P[ok]) * w
       if robust:
         # per marker: residual vector of norm f sqrt(log(1 + (|e| / f)^2)), along e
@@ -535,6 +571,7 @@ class MarkerModel:
                                        bounds=(lo, hi), xtol=1e-6, ftol=1e-6,
                                        max_nfev=100)
     self.last_grad = sol.grad  # gradient of the cost at the solution (ik_trial chart_switch)
+    sol.x = feasible(sol.x)
     err = np.linalg.norm(self.markers(self.pose(sol.x, q_root_ref)) - P, axis=1)
     err[~self.active] = np.nan
     if robust:
