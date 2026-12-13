@@ -143,6 +143,28 @@ def _limit_balls(q, lo, hi, idx, radius2, xp=np):
   q[..., idx] = xp.where(v2 > radius2, base + t * delta, v)
 
 
+def _limit_ball_steps(q, prev, idx, step, xp=np):
+  """Bound angular displacement after the component and angle projections.
+
+  The distance between rotations is at most the length of the rotation-vector
+  step. Shorten only steps whose quaternion distance exceeds the bound. Moving
+  toward the previous feasible vector preserves the cone and component bounds.
+  """
+  if not len(idx):
+    return
+  a, b = prev[..., idx], q[..., idx]
+  delta = b - a
+  length = xp.sqrt((delta * delta).sum(-1))
+  if xp is np and (length <= step).all():
+    return
+  # Dot product of the unit quaternions for a and b. The shared reference cancels.
+  ha, hb = 0.5 * xp.sqrt((a * a).sum(-1)), 0.5 * xp.sqrt((b * b).sum(-1))
+  dot = xp.cos(ha) * xp.cos(hb) + 0.25 * (a * b).sum(-1) * xp.sinc(ha / np.pi) * xp.sinc(hb / np.pi)
+  over = (step < np.pi) & (length > step) & (xp.abs(dot) < xp.cos(0.5 * step))
+  scale = step / xp.clip(length, 1e-30, None)
+  q[..., idx] = xp.where(over[..., None], a + scale[..., None] * delta, b)
+
+
 class MarkerModel:
   """A model profile with a marker set's markers as sites, the IK's free joints, sole points
   and palms. profile / markerset: names or objects (default M2M_MODEL / M2M_MARKER_SET).
@@ -256,6 +278,7 @@ class MarkerModel:
         free.append(n)
         adr.append(int(m.jnt_qposadr[j]))
     self.ball_idx = np.asarray(limited, int)[:, None] + np.arange(3)
+    self.ball_step_idx = np.asarray([b[0] for b in self.balls], int)[:, None] + np.arange(3)
     self.ball_radius2 = np.square(np.asarray(radii, float)[:, None])
     self.ball_joints = [n for n in self.free if int(m.jnt_type[m.joint(n).id]) == BALL]
     self.free = free
@@ -523,9 +546,11 @@ class MarkerModel:
       atg = np.array([contact["anchors"][i] for i in aid]).reshape(-1, 3)
 
     def feasible(x):
-      if len(self.ball_idx):
+      if self.balls:
         x = x.copy()
         _limit_balls(x[6:], lo[6:], hi[6:], self.ball_idx, self.ball_radius2)
+        if contact is not None and x_prev is not None:
+          _limit_ball_steps(x[6:], x_prev[6:], self.ball_step_idx, st)
       return x
 
     def res(x):

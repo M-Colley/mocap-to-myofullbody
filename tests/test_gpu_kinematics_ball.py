@@ -113,6 +113,35 @@ def test_speed_box_at_angle_limit():
   np.testing.assert_array_equal(q[1:], [[0.1, 0., 0.2], [0., 0., 0.]])
 
 
+def _shoulder_step(mm):
+  x = np.r_[mm.qref[:3], np.zeros(3), mm.jx(mm.qref)]
+  k, a, _, _ = mm.balls[0]
+  target = x.copy()
+  target[6 + k:9 + k] = [0.5, 0.5, 0.0]
+  markers = mm.markers(mm.pose(target, mm.qref[3:7])).copy()
+  return x, target, markers, a
+
+
+def test_ball_speed():
+  mm = ball_model()
+  x, target, markers, a = _shoulder_step(mm)
+  root = mm.qref[3:7]
+  contact = dict(anchors={}, floor=-1., w_floor=0., w_anchor=0., max_step=15 / 60)
+  sol, _ = mm.solve(markers, target, root, x_prev=x, contact=contact)
+  angle = sRot.from_quat(mm.pose(sol, root)[a:a + 4][[1, 2, 3, 0]]).magnitude()
+  assert 0 < angle <= contact["max_step"] + 1e-12
+
+
+def test_legal_ball_step_keeps_its_rotation():
+  # At a rotated start the vector step can exceed the relative angle.
+  prev = np.array([2., 0., 0.])
+  q = np.array([2., 0.19, 0.19])
+  assert (sRot.from_rotvec(q) * sRot.from_rotvec(prev).inv()).magnitude() < 0.25 < np.linalg.norm(q - prev)
+  expected = q.copy()
+  ik._limit_ball_steps(q, prev, np.array([[0, 1, 2]]), 0.25)
+  np.testing.assert_array_equal(q, expected)
+
+
 def test_warp_ball():
   import pytest
   torch = pytest.importorskip("torch")
@@ -131,6 +160,22 @@ def test_warp_ball():
     solver.iterate(batch)
     angles = torch.linalg.norm(batch.q[:, solver.ball_idx], dim=-1)
     assert torch.all(angles <= solver.ball_radius2[:, 0].sqrt() + 1e-12)
+
+
+def test_warp_ball_speed():
+  import pytest
+  torch = pytest.importorskip("torch")
+  pytest.importorskip("warp")
+  from mocap2myo import ik_gpu
+  mm = ball_model()
+  x, _, markers, a = _shoulder_step(mm)
+  P = np.stack([mm.markers(mm.qref).copy(), markers])
+  first = (x, np.zeros(len(mm.labels)), mm.qref[3:7])
+  for device in (["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]):
+    (q, _), = ik_gpu.ik_trials_gpu(mm, [P], first=[first], rate=60, smooth=0., w_floor=0., w_anchor=0.,
+                                  robust=0.025, device=device, graphs=device != "cpu", min_batch=1)
+    r = sRot.from_quat(q[:, [a + 1, a + 2, a + 3, a]])
+    assert 0 < (r[1] * r[0].inv()).magnitude() <= 15 / 60 + 1e-12
 
 
 if __name__ == "__main__":

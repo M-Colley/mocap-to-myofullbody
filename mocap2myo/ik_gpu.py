@@ -487,6 +487,7 @@ class _Batch:
     self.P, self.ok = z(B, nm, 3), z(B, nm, dtype=torch.bool, device=ik.device)
     self.group = z(B, dtype=torch.int32, device=ik.device)
     self.lo, self.hi, self.x_prev, self.sm = z(B, nf), z(B, nf), z(B, nf), z(B, nf)
+    self.max_step = torch.full((B, 1), np.pi, **t)
     self.floor = z(B)
     self.anc_on = z(B, nfp, dtype=torch.bool, device=ik.device)
     self.anc_tgt = z(B, nfp, 3)
@@ -520,6 +521,7 @@ class GpuIK:
     self.jlo = torch.tensor(mm.lo, **t)
     self.jhi = torch.tensor(mm.hi, **t)
     self.ball_idx = torch.tensor(mm.ball_idx, device=device)
+    self.ball_step_idx = torch.tensor(mm.ball_step_idx, device=device)
     self.ball_radius2 = torch.tensor(mm.ball_radius2, **t)
     self.mtp_mask = torch.zeros(self.nf, **t)
     self.mtp_mask[torch.tensor(info["mtp"], dtype=torch.long, device=device)] = 1
@@ -618,6 +620,7 @@ class GpuIK:
     done stay as they are."""
     bt.q.copy_(torch.minimum(torch.maximum(bt.q, bt.lo + 1e-9), bt.hi - 1e-9))
     mk._limit_balls(bt.q, bt.lo, bt.hi, self.ball_idx, self.ball_radius2, torch)
+    mk._limit_ball_steps(bt.q, bt.x_prev, self.ball_step_idx, bt.max_step, torch)
     F, H, g, pts = self._eval(bt, bt.pos, bt.R, bt.q)
     bt.F.copy_(F)
     bt.H.copy_(H)
@@ -668,6 +671,7 @@ class GpuIK:
     R_t = _rotvec_to_mat(dx[:, 3:6]) @ bt.R
     q_t = torch.minimum(torch.maximum(q + dx[:, 6:], lo), hi)
     mk._limit_balls(q_t, lo, hi, self.ball_idx, self.ball_radius2, torch)
+    mk._limit_ball_steps(q_t, bt.x_prev, self.ball_step_idx, bt.max_step, torch)
     F_t, H_t, g_t, pts_t = self._eval(bt, pos_t, R_t, q_t)
     acc = (ok & (F_t <= bt.F)) | (work & fresh)
     step = dx.abs().amax(1)
@@ -1080,6 +1084,8 @@ def ik_trials_gpu(mm, Ps, smooth=0.05, restarts=8, seed=0, rate=None, contact=Tr
       xp = cs["q"]
       put(bt.x_prev, xp, a1)
       st = mstep_t[spc][:, None]
+      if len(ik.ball_step_idx):
+        put(bt.max_step, st, a1)
       put(bt.lo, torch.maximum(ik.jlo, xp - st), a1)
       put(bt.hi, torch.minimum(ik.jhi, xp + st), a1)
       gi = grp_t[spc].long()
